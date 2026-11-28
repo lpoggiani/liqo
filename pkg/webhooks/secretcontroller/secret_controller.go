@@ -34,11 +34,14 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/record"
+	"k8s.io/client-go/util/retry"
 	"k8s.io/klog/v2"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"github.com/liqotech/liqo/pkg/consts"
 	"github.com/liqotech/liqo/pkg/utils/certificate"
@@ -88,8 +91,44 @@ type SecretReconciler struct {
 // +kubebuilder:rbac:groups=admissionregistration.k8s.io,resources=mutatingwebhookconfigurations,verbs=get;list;watch;update
 // +kubebuilder:rbac:groups=admissionregistration.k8s.io,resources=validatingwebhookconfigurations,verbs=get;list;watch;update
 
-// Reconcile Secret resources for webhooks.
+// Reconcile handles both the webhook certificate Secret and the webhook
+// configurations themselves. The controller watches the Secret because a
+// certificate renewal changes the CA bundle that must be stamped into every
+// webhook configuration; it also watches the Validating/MutatingWebhookConfiguration
+// objects labelled liqo.io/webhook=true because a chart upgrade can replace a
+// webhook entry with an EMPTY caBundle (the Helm template has no caBundle field)
+// and nothing else re-triggers the stamping — leading to x509 "certificate
+// signed by unknown authority" on every call to that webhook (observed with
+// virtualnode.validate.liqo.io after upgrading to v1.3.0).
 func (r *SecretReconciler) Reconcile(ctx context.Context, req ctrl.Request) (res ctrl.Result, err error) {
+	if req.NamespacedName.Namespace == "" {
+		// Triggered by a webhook configuration (cluster-scoped object):
+		// just make sure the current CA bundle is stamped into it.
+		secret := &corev1.Secret{}
+		secretKey := client.ObjectKey{Namespace: r.liqoNamespace, Name: r.secretName}
+		if err = r.Get(ctx, secretKey, secret); err != nil {
+			if errors.IsNotFound(err) {
+				klog.V(4).Infof("Secret %s not found", secretKey)
+				// Requeue explicitly: the Secret watch may have been
+				// missed (e.g. cache resync), and the CA might appear
+				// without a new event reaching us.
+				return ctrl.Result{RequeueAfter: time.Minute}, nil
+			}
+			klog.Error(err, "unable to get Secret")
+			return ctrl.Result{}, err
+		}
+		ca := secret.Data["ca"]
+		if len(ca) == 0 {
+			// Certificate not generated yet; the Secret watch will retry.
+			return ctrl.Result{RequeueAfter: time.Minute}, nil
+		}
+		if err := patchWebhookCABundle(ctx, r.Client, ca); err != nil {
+			klog.Error(err, "unable to re-stamp webhook CA bundle")
+			return ctrl.Result{}, err
+		}
+		return ctrl.Result{}, nil
+	}
+
 	var secret corev1.Secret
 	if err = r.Get(ctx, req.NamespacedName, &secret); err != nil {
 		if errors.IsNotFound(err) {
@@ -114,9 +153,20 @@ func (r *SecretReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	secretPredicate := predicate.NewPredicateFuncs(func(object client.Object) bool {
 		return object.GetNamespace() == r.liqoNamespace && object.GetName() == r.secretName
 	})
+	webhookConfigPredicate := predicate.NewPredicateFuncs(func(object client.Object) bool {
+		return object.GetLabels()[consts.WebHookLabel] == consts.WebHookLabelValue
+	})
 
 	return ctrl.NewControllerManagedBy(mgr).Named(consts.CtrlSecretWebhook).
 		For(&corev1.Secret{}, builder.WithPredicates(secretPredicate)).
+		Watches(&adminssionregistrationv1.MutatingWebhookConfiguration{},
+			handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, o client.Object) []reconcile.Request {
+				return []reconcile.Request{{NamespacedName: client.ObjectKey{Namespace: "", Name: o.GetName()}}}
+			}), builder.WithPredicates(webhookConfigPredicate)).
+		Watches(&adminssionregistrationv1.ValidatingWebhookConfiguration{},
+			handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, o client.Object) []reconcile.Request {
+				return []reconcile.Request{{NamespacedName: client.ObjectKey{Namespace: "", Name: o.GetName()}}}
+			}), builder.WithPredicates(webhookConfigPredicate)).
 		Complete(r)
 }
 
@@ -235,14 +285,35 @@ func patchWebhookCABundle(ctx context.Context, cl client.Client, ca []byte) erro
 	}
 
 	for i := range mwhcList.Items {
-		mwhc := &mwhcList.Items[i]
-		for j := range mwhc.Webhooks {
-			hook := &mwhc.Webhooks[j]
-			hook.ClientConfig.CABundle = ca
+		name := mwhcList.Items[i].Name
+		changed := false
+		for j := range mwhcList.Items[i].Webhooks {
+			hook := &mwhcList.Items[i].Webhooks[j]
+			if !bytes.Equal(hook.ClientConfig.CABundle, ca) {
+				hook.ClientConfig.CABundle = ca
+				changed = true
+			}
+		}
+		// Skip the Update when every hook already has the right bundle:
+		// an unconditional update would re-trigger the webhook-config
+		// watch and ping-pong reconciles forever.
+		if !changed {
+			continue
 		}
 
-		if err := cl.Update(ctx, mwhc); err != nil {
-			return fmt.Errorf("unable to update MutatingWebhookConfiguration: %w", err)
+		// Re-Get inside the retry closure: RetryOnConflict only re-invokes
+		// fn, and Updating the stale listed object would conflict forever.
+		if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+			fresh := &adminssionregistrationv1.MutatingWebhookConfiguration{}
+			if err := cl.Get(ctx, client.ObjectKey{Name: name}, fresh); err != nil {
+				return err
+			}
+			for j := range fresh.Webhooks {
+				fresh.Webhooks[j].ClientConfig.CABundle = ca
+			}
+			return cl.Update(ctx, fresh)
+		}); err != nil {
+			return fmt.Errorf("unable to update MutatingWebhookConfiguration %s: %w", name, err)
 		}
 	}
 
@@ -252,14 +323,30 @@ func patchWebhookCABundle(ctx context.Context, cl client.Client, ca []byte) erro
 	}
 
 	for i := range vwhcList.Items {
-		vwhc := &vwhcList.Items[i]
-		for j := range vwhc.Webhooks {
-			hook := &vwhc.Webhooks[j]
-			hook.ClientConfig.CABundle = ca
+		name := vwhcList.Items[i].Name
+		changed := false
+		for j := range vwhcList.Items[i].Webhooks {
+			hook := &vwhcList.Items[i].Webhooks[j]
+			if !bytes.Equal(hook.ClientConfig.CABundle, ca) {
+				hook.ClientConfig.CABundle = ca
+				changed = true
+			}
+		}
+		if !changed {
+			continue
 		}
 
-		if err := cl.Update(ctx, vwhc); err != nil {
-			return fmt.Errorf("unable to update ValidatingWebhookConfiguration: %w", err)
+		if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+			fresh := &adminssionregistrationv1.ValidatingWebhookConfiguration{}
+			if err := cl.Get(ctx, client.ObjectKey{Name: name}, fresh); err != nil {
+				return err
+			}
+			for j := range fresh.Webhooks {
+				fresh.Webhooks[j].ClientConfig.CABundle = ca
+			}
+			return cl.Update(ctx, fresh)
+		}); err != nil {
+			return fmt.Errorf("unable to update ValidatingWebhookConfiguration %s: %w", name, err)
 		}
 	}
 

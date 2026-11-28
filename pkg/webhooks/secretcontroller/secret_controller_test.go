@@ -32,6 +32,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"github.com/liqotech/liqo/pkg/consts"
 )
@@ -219,5 +220,81 @@ var _ = Describe("HandleSecret", func() {
 			Expect(secret.Data["ca"]).ToNot(Equal([]byte("not-a-cert")))
 			Expect(secret.Data["tls.crt"]).ToNot(Equal([]byte("not-a-cert")))
 		})
+	})
+})
+
+var _ = Describe("Reconcile on webhook configuration events", func() {
+	const (
+		secretNamespace = "liqo"
+		secretName      = "liqo-webhook-certs"
+	)
+
+	var (
+		ctx    context.Context
+		cl     client.Client
+		scheme *runtime.Scheme
+		r      *SecretReconciler
+	)
+
+	BeforeEach(func() {
+		ctx = context.Background()
+		scheme = runtime.NewScheme()
+		_ = corev1.AddToScheme(scheme)
+		_ = adminssionregistrationv1.AddToScheme(scheme)
+		r = NewSecretReconciler(nil, scheme, secretNamespace, secretName, nil)
+	})
+
+	It("should re-stamp the CA bundle into a VWC with an empty caBundle", func() {
+		// Reproduces the v1.3.0 upgrade bug: the chart replaces the webhook
+		// entries with empty caBundle and nothing re-triggers the stamping.
+		secret := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: secretName, Namespace: secretNamespace},
+			Data:       map[string][]byte{"ca": []byte("current-ca")},
+		}
+		vwhc := &adminssionregistrationv1.ValidatingWebhookConfiguration{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:   "liqo-webhook",
+				Labels: map[string]string{consts.WebHookLabel: consts.WebHookLabelValue},
+			},
+			Webhooks: []adminssionregistrationv1.ValidatingWebhook{
+				{Name: "virtualnode.validate.liqo.io"}, // empty caBundle, like the chart leaves it
+			},
+		}
+		cl = fake.NewClientBuilder().WithScheme(scheme).WithObjects(secret, vwhc).Build()
+		r.Client = cl
+
+		// Cluster-scoped object: empty namespace in the request.
+		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKey{Name: "liqo-webhook"}})
+		Expect(err).ToNot(HaveOccurred())
+
+		updated := &adminssionregistrationv1.ValidatingWebhookConfiguration{}
+		Expect(cl.Get(ctx, client.ObjectKeyFromObject(vwhc), updated)).To(Succeed())
+		Expect(updated.Webhooks[0].ClientConfig.CABundle).To(Equal([]byte("current-ca")))
+	})
+
+	It("should do nothing when the certificate secret has no CA yet", func() {
+		secret := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: secretName, Namespace: secretNamespace},
+			Data:       map[string][]byte{},
+		}
+		vwhc := &adminssionregistrationv1.ValidatingWebhookConfiguration{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:   "liqo-webhook",
+				Labels: map[string]string{consts.WebHookLabel: consts.WebHookLabelValue},
+			},
+			Webhooks: []adminssionregistrationv1.ValidatingWebhook{
+				{Name: "virtualnode.validate.liqo.io"},
+			},
+		}
+		cl = fake.NewClientBuilder().WithScheme(scheme).WithObjects(secret, vwhc).Build()
+		r.Client = cl
+
+		res, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKey{Name: "liqo-webhook"}})
+		Expect(err).ToNot(HaveOccurred())
+		Expect(res.RequeueAfter).To(BeNumerically(">", 0))
+
+		updated := &adminssionregistrationv1.ValidatingWebhookConfiguration{}
+		Expect(cl.Get(ctx, client.ObjectKeyFromObject(vwhc), updated)).To(Succeed())
+		Expect(updated.Webhooks[0].ClientConfig.CABundle).To(BeEmpty())
 	})
 })
